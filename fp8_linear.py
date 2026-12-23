@@ -29,11 +29,14 @@ def _quantize_fp8_tensorwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 
 
 def _quantize_fp8_fast(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fast BF16-native per-tensor FP8 E4M3 quantization (avoids full FP32 intermediate)."""
-    amax = x.detach().abs().amax().to(torch.float32).clamp_min(1e-12)
-    scale_inv = amax / _FP8_E4M3_MAX
-    scale = (_FP8_E4M3_MAX / amax).to(x.dtype)
-    x_fp8 = (x * scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    """FP32-scaled per-tensor FP8 E4M3 quantization with finiteness guard."""
+    x_f32 = x.detach().to(torch.float32)
+    amax = x_f32.abs().amax().clamp(min=1e-12, max=1e30)
+    if not torch.isfinite(amax):
+        amax = torch.tensor(1.0, device=x.device, dtype=torch.float32)
+    scale_inv = (amax / _FP8_E4M3_MAX).to(torch.float32)
+    scale = (_FP8_E4M3_MAX / amax).to(torch.float32)
+    x_fp8 = (x_f32 * scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
     return x_fp8, scale_inv
 
 
@@ -88,7 +91,7 @@ class _CachedFP8LinearFn(torch.autograd.Function):
                 scale_a=g_scale_inv,
                 scale_b=w_scale_inv,
                 out_dtype=torch.bfloat16,
-                use_fast_accum=ctx.use_fast_accum,
+                use_fast_accum=False,
             )
             grad_input = gi.to(ctx.x_dtype).reshape(ctx.orig_shape)
 
@@ -103,7 +106,7 @@ class _CachedFP8LinearFn(torch.autograd.Function):
                 scale_a=g_scale_inv,
                 scale_b=x_scale_inv,
                 out_dtype=torch.bfloat16,
-                use_fast_accum=ctx.use_fast_accum,
+                use_fast_accum=False,
             )
             grad_weight = gw.to(ctx.weight_dtype)
 
@@ -144,6 +147,8 @@ class CachedFP8Linear(nn.Module):
             return F.linear(x, self.weight, self.bias)
         if self._w_fp8 is None or self._w_t_fp8 is None or self._w_scale_inv is None:
             self.refresh_weight_cache()
+        if torch.compiler.is_compiling():
+            return F.linear(x, self.weight, self.bias)
         return _CachedFP8LinearFn.apply(
             x,
             self.weight,
