@@ -1,0 +1,58 @@
+# Virtual environments & Python caches
+.venv/
+.venv-*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Checkpoints, exports, and logs (never commit weights or training state)
+checkpoints/
+release/
+runs/
+logs/
+benchmark-results/
+*.log
+train_log.jsonl
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.tmp
+
+# Pretraining & SFT binaries, tokenizers, and build state
+datasets/
+data/pretrain*/
+data/custom*/
+data/local*/
+data/cyber*/
+data/**/*.bin
+data/**/*.npy
+data/**/*.npz
+data/**/*.model
+data/**/*.vocab
+data/**/*.parquet
+data/**/*.arrow
+data/**/*.tar
+data/**/*.tar.gz
+data/**/*.zip
+data/**/*.zst
+data/**/meta.json
+data/**/pretrain_state.json
+data/**/tok_corpus.txt
+
+# Ignore custom user datasets inside data/ while keeping tracked starter files
+data/*.jsonl
+data/*.json
+data/*.txt
+data/*.md
+data/*.csv
+data/sft/*.jsonl
+data/sft/*.json
+data/sft/*.txt
+!data/sft/aletheia_sft.jsonl
+!data/sft/lyra_sft.jsonl
+
+# User local chat config
+chat.json

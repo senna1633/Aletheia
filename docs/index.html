@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lyra-326M - Technical Documentation</title>
+    <meta name="description" content="Technical documentation for Lyra-326M, a from-scratch Transformer trained on a single RTX 3060 Ti.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <nav class="nav">
+        <div class="nav-inner">
+            <a href="#" class="logo">Lyra<span>326M</span></a>
+            <div class="nav-links">
+                <a href="#architecture">Architecture</a>
+                <a href="#training">Training</a>
+                <a href="#ledger">Failure Ledger</a>
+                <a href="#usage">Usage</a>
+                <a href="https://github.com/luka0x12/Lyra" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+        </div>
+    </nav>
+
+    <main>
+        <header class="hero">
+            <p class="eyebrow">PTL-1 · NINE-SEVEN</p>
+            <h1>A 326M-parameter Transformer trained from scratch on one RTX 3060 Ti.</h1>
+            <p class="lede">Lyra is a decoder-only language model trained on 6.4 billion tokens. This documentation covers the architecture, the training pipeline, and the engineering failures encountered and resolved during development.</p>
+            
+            <div class="stats">
+                <div class="stat">
+                    <span class="stat-val">326,160,384</span>
+                    <span class="stat-label">Parameters</span>
+                </div>
+                <div class="stat">
+                    <span class="stat-val">6.4B</span>
+                    <span class="stat-label">Token Budget</span>
+                </div>
+                <div class="stat">
+                    <span class="stat-val">10,000</span>
+                    <span class="stat-label">Tokens / sec</span>
+                </div>
+                <div class="stat">
+                    <span class="stat-val">178h</span>
+                    <span class="stat-label">Wall Clock</span>
+                </div>
+            </div>
+        </header>
+
+        <section id="architecture" class="section">
+            <h2>Architecture</h2>
+            <p>Lyra follows the standard decoder-only Transformer paradigm, with four specific substitutions to improve training stability and inference efficiency at this scale.</p>
+            
+            <div class="grid-2">
+                <div class="card">
+                    <h3>Dimensions</h3>
+                    <ul class="spec-list">
+                        <li><span>Layers</span><span>24</span></li>
+                        <li><span>Attention Heads</span><span>16</span></li>
+                        <li><span>Head Dimension</span><span>64</span></li>
+                        <li><span>Hidden Width</span><span>1024</span></li>
+                        <li><span>SwiGLU Intermediate</span><span>2816</span></li>
+                        <li><span>Context Window</span><span>1024 tokens</span></li>
+                        <li><span>Vocabulary</span><span>16,384 (BPE)</span></li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Key Mechanisms</h3>
+                    <ul class="spec-list">
+                        <li><span>Normalization</span><span>RMSNorm</span></li>
+                        <li><span>Attention</span><span>Causal + QK-Norm</span></li>
+                        <li><span>Positions</span><span>Learned Absolute</span></li>
+                        <li><span>Residuals</span><span>Scaled by 1/√24</span></li>
+                        <li><span>Output Head</span><span>Tied to Embeddings</span></li>
+                        <li><span>Tokenizer</span><span>SentencePiece</span></li>
+                        <li><span>Byte Fallback</span><span>Enabled</span></li>
+                    </ul>
+                </div>
+            </div>
+
+            <h3>The Math</h3>
+            <pre><code># RMSNorm (No mean subtraction)
+y = x / sqrt(mean(x²) + 1e-5) ⊙ g
+
+# SwiGLU Feed-Forward
+FFN(x) = (SiLU(x W1) ⊙ (x W2)) W3
+
+# Residual Scaling (Variance control)
+x ← x + (1 / sqrt(24)) * Sublayer(RMSNorm(x))</code></pre>
+        </section>
+
+        <section id="training" class="section">
+            <h2>Training Pipeline</h2>
+            <p>The model was trained in two distinct phases: raw next-token prediction, followed by supervised fine-tuning (SFT) with masked loss.</p>
+
+            <h3>Phase 1: Pretraining</h3>
+            <div class="data-mix">
+                <div class="mix-bar">
+                    <div class="seg web" style="width: 70%">FineWeb-Edu (70%)</div>
+                    <div class="seg cos" style="width: 20%">Cosmopedia (20%)</div>
+                    <div class="seg py" style="width: 10%">Python-Edu (10%)</div>
+                </div>
+            </div>
+            <ul class="bullet-list">
+                <li><strong>Optimizer:</strong> AdamW (β₁=0.9, β₂=0.95, wd=0.1)</li>
+                <li><strong>Learning Rate:</strong> 6e-4 peak, 2000-step warmup, cosine decay to 6e-5</li>
+                <li><strong>Batch Size:</strong> 4 micro-batches × 8 accumulation = 32,768 tokens/step</li>
+                <li><strong>Precision:</strong> bf16 autocast, fp32 master weights</li>
+                <li><strong>Checkpointing:</strong> Full activation checkpointing to fit 8GB VRAM</li>
+            </ul>
+
+            <h3>Phase 2: Supervised Fine-Tuning (SFT-1)</h3>
+            <p>The base model was fine-tuned on ~78,000 examples. Loss was strictly masked to assistant tokens; the model is never penalized for failing to predict the user's prompt.</p>
+            <ul class="bullet-list">
+                <li><strong>Learning Rate:</strong> 5e-5 peak, 3% warmup, cosine decay</li>
+                <li><strong>Epochs:</strong> 3</li>
+                <li><strong>Sources:</strong> Tulu-3, OpenOrca, SciQ, DailyDialog, Python-18k, and a custom 1,000-example identity/honesty set.</li>
+            </ul>
+        </section>
+
+        <section id="ledger" class="section">
+            <h2>The Failure Ledger</h2>
+            <p>Building a training pipeline from scratch on constrained hardware surfaces every edge case in PyTorch. These are the 9 major defects encountered, and how they were resolved.</p>
+
+            <div class="ledger">
+                <details class="ledger-item">
+                    <summary><span class="num">01</span> The 8x Loss Illusion</summary>
+                    <p>The dashboard displayed a loss of ~35.0, while validation was ~4.4. <strong>Cause:</strong> The GPU accumulator summed one mean-loss per <em>micro-step</em> (8 per optimizer step), but the readout only divided by the number of optimizer steps. <strong>Fix:</strong> Divide the running sum by <code>nwin * accum_steps</code>.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">02</span> The Resume Rewind</summary>
+                    <p>Restarting with <code>--resume</code> silently threw away 10 hours of compute. <strong>Cause:</strong> <code>best.pt</code> only updated when validation improved. During long flat stretches, it went stale, and <code>--resume</code> loaded the old file. <strong>Fix:</strong> Introduced <code>last.pt</code> which saves every 500 steps regardless of validation metrics. Resume prefers <code>last.pt</code>.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">03</span> Data Prep OOM at 645M Tokens</summary>
+                    <p>The data builder was killed by the OS on a 32GB machine. <strong>Cause:</strong> Holding token IDs in Python lists consumes ~36 bytes per integer. <strong>Fix:</strong> Streamed documents through a generator and flushed raw <code>int32</code> binary chunks directly to disk every 4M tokens. Peak RAM dropped to &lt;1GB.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">04</span> CUDAGraph Collisions</summary>
+                    <p><code>torch.compile(mode="max-autotune")</code> crashed on step 2. <strong>Cause:</strong> Max-autotune enables CUDA graphs, which require static memory addresses. Gradient accumulation with <code>set_to_none=True</code> frees and reallocates <code>.grad</code> tensors, breaking the graph. <strong>Fix:</strong> Reverted to <code>mode="default"</code>.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">05</span> The 134MB OOM</summary>
+                    <p>Out of memory errors at exactly 128MB allocations. <strong>Cause:</strong> The cross-entropy loss function was manually casting logits to <code>.float()</code> in Python, materializing a massive 134MB fp32 tensor before the kernel ran. <strong>Fix:</strong> Removed the manual cast. <code>F.cross_entropy</code> handles bf16 natively and upcasts internally.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">06</span> Punctuation Soup</summary>
+                    <p>Generation output <code>⁇ user|> |||||||||</code>. <strong>Cause:</strong> The streaming data pipeline dropped the regex split for chat markers, meaning the literal text <code>&lt;|user|&gt;</code> was tokenized as standard subwords instead of reserved IDs 3 and 4. <strong>Fix:</strong> Restored the marker split in the tokenizer wrapper.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">07</span> Checkpoint Memory Leak</summary>
+                    <p>Resuming from a checkpoint immediately caused an OOM. <strong>Cause:</strong> <code>torch.load(..., map_location="cuda")</code> loaded the 1.3GB checkpoint into VRAM, and the local variable <code>c</code> was never deleted, keeping a second copy of the weights alive. <strong>Fix:</strong> Load to CPU (<code>map_location="cpu"</code>), copy to model, then <code>del c</code>.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">08</span> Dynamic Shape Thrashing</summary>
+                    <p>SFT training was 4x slower than pretraining and VRAM kept climbing. <strong>Cause:</strong> The SFT batch builder grouped examples by exact token length, resulting in hundreds of unique sequence lengths. <code>torch.compile</code> recompiled the graph for every new shape. <strong>Fix:</strong> Snapped sequence lengths to 6 static buckets (128, 256, 384, 512, 768, 1024) and padded to the bucket ceiling.</p>
+                </details>
+                <details class="ledger-item">
+                    <summary><span class="num">09</span> Random Validation Noise</summary>
+                    <p>Validation loss bounced wildly, making it impossible to tell if the model was improving. <strong>Cause:</strong> <code>evaluate()</code> drew fresh random windows from the validation set on every call. <strong>Fix:</strong> Generated a fixed set of random seeds at startup to evaluate the exact same validation windows every time.</p>
+                </details>
+            </div>
+        </section>
+
+        <section id="usage" class="section">
+            <h2>Usage</h2>
+            <p>Lyra uses a custom architecture and is not natively supported by the <code>transformers</code> library. You must use the provided <code>model.py</code> and <code>lyra_tokenizer.py</code> files.</p>
+
+            <h3>Installation</h3>
+            <pre><code>git clone https://huggingface.co/luka0x12/Lyra-326M-Instruct
+cd Lyra-326M-Instruct
+pip install torch safetensors sentencepiece numpy</code></pre>
+
+            <h3>Interactive Chat</h3>
+            <pre><code>python chat.py</code></pre>
+
+            <h3>Python API</h3>
+            <pre><code>import torch
+from model import GPT, GPTConfig
+from lyra_tokenizer import Tokenizer
+from safetensors.torch import load_file
+import json
+
+# Load config and weights
+cfg = json.load(open("config.json"))
+model = GPT(GPTConfig(**cfg))
+model.load_state_dict(load_file("model.safetensors"), strict=False)
+model.eval()
+
+# Load tokenizer
+tok = Tokenizer("tok.model")
+
+# Build prompt
+prompt = "&lt;|user|&gt;What is the capital of France?&lt;|assistant|&gt;"
+ids = torch.tensor([tok.encode(prompt)])
+
+# Generate (simplified)
+with torch.no_grad():
+    logits, _ = model(ids)
+    # ... sampling logic ...</code></pre>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>Built by <a href="https://github.com/luka0x12" target="_blank">Luka</a>. Weights licensed under CC-BY-NC-4.0. Code licensed under Apache-2.0.</p>
+    </footer>
+
+    <script src="main.js"></script>
+</body>
+</html>

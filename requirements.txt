@@ -1,0 +1,12 @@
+# Core dependencies for pretraining, SFT, export, and chat
+# Install PyTorch for your CUDA version first from https://pytorch.org/get-started/locally/
+# Example (Linux / Kubuntu with CUDA 12.4+):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+numpy>=1.26.0
+sentencepiece>=0.2.0
+datasets>=3.0.0
+huggingface_hub>=0.24.0
+safetensors>=0.4.3
+tqdm>=4.66.0
+# Optional (recommended on CUDA GPUs for 8-bit AdamW / PagedAdamW8bit):
+bitsandbytes>=0.45.0
