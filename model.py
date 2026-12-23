@@ -403,7 +403,7 @@ class Attention(nn.Module):
                 device, dtype, self.n_head, self.n_kv_head, self.hd
             )
 
-    def forward(self, x, past_kv=None, use_cache=False):
+    def forward(self, x, past_kv=None, use_cache=False, pos_offset=None):
         B, T, C = x.shape
         q_size = self.n_embd
         kv_size = self.n_kv_head * self.hd
@@ -417,14 +417,15 @@ class Attention(nn.Module):
         q = self.q_norm(q)
         k = self.k_norm(k)
 
-        pos_offset = past_kv[0].size(2) if past_kv is not None else 0
+        cache_len = past_kv[0].size(2) if past_kv is not None else 0
+        rope_offset = cache_len if pos_offset is None else pos_offset
         if self.position_encoding == "rope":
             if self.hd % 2:
                 raise ValueError(f"RoPE requires an even head dimension, got {self.hd}")
-            cos, sin = self._rope_angles(pos_offset + T, x.device, q.dtype)
-            if pos_offset:
-                cos = cos[:, :, pos_offset:pos_offset + T, :]
-                sin = sin[:, :, pos_offset:pos_offset + T, :]
+            cos, sin = self._rope_angles(rope_offset + T, x.device, q.dtype)
+            if rope_offset:
+                cos = cos[:, :, rope_offset:rope_offset + T, :]
+                sin = sin[:, :, rope_offset:rope_offset + T, :]
             q = self._apply_rope(q, cos, sin)
             k = self._apply_rope(k, cos, sin)
 
@@ -441,13 +442,13 @@ class Attention(nn.Module):
             present_kv = None
 
         if (self.local_window and self.local_backend == "flex" and self.training
-                and q.is_cuda and pos_offset == 0):
+                and q.is_cuda and cache_len == 0):
             from flex_local_attention import flex_local_attention
             y = flex_local_attention(q, k, v, self.local_window)
             out = _compact_linear(self.proj, y.transpose(1, 2).contiguous().view(B, T, C), self._compact_state)
             return (out, present_kv) if use_cache else out
 
-        if self.local_window and self.local_backend == "flash-attn" and pos_offset == 0:
+        if self.local_window and self.local_backend == "flash-attn" and cache_len == 0:
             flash_attn_func = None
             if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
                 try:
@@ -483,9 +484,9 @@ class Attention(nn.Module):
 
         sdpa_kwargs = {"enable_gqa": True} if use_native_gqa else {}
         if self.local_window:
-            y = local_causal_attention(q, k, v, self.local_window, pos_offset,
+            y = local_causal_attention(q, k, v, self.local_window, cache_len,
                                        enable_gqa=use_native_gqa)
-        elif pos_offset == 0:
+        elif cache_len == 0:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True, **sdpa_kwargs)
         elif T == 1:
             # Single decode token attends to all cached past tokens plus itself
@@ -493,7 +494,7 @@ class Attention(nn.Module):
         else:
             # Multi-token chunked prefill with cache: bottom-right causal alignment
             total_k = k.size(2)
-            attn_mask = torch.ones((T, total_k), device=q.device, dtype=torch.bool).tril(diagonal=pos_offset)
+            attn_mask = torch.ones((T, total_k), device=q.device, dtype=torch.bool).tril(diagonal=cache_len)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, **sdpa_kwargs)
 
         out = _compact_linear(self.proj, y.transpose(1, 2).contiguous().view(B, T, C), self._compact_state)
@@ -580,12 +581,12 @@ class Block(nn.Module):
         # Residual scaling: stabilizes training for deeper networks
         self.resid_scale = 1.0 / math.sqrt(cfg.n_layer)
 
-    def forward(self, x, past_kv=None, use_cache=False):
+    def forward(self, x, past_kv=None, use_cache=False, pos_offset=None):
         if self.mhc_streams > 1:
             # x: (B, T, N, C)
             a_in, h_post1, alphas1 = self.mhc1.pre(x)
             if use_cache:
-                a, present_kv = self.attn(self.ln1(a_in), past_kv=past_kv, use_cache=True)
+                a, present_kv = self.attn(self.ln1(a_in), past_kv=past_kv, use_cache=True, pos_offset=pos_offset)
             else:
                 a = self.attn(self.ln1(a_in))
             x = self.mhc1.post(x, a, h_post1, alphas1, self.resid_scale)
@@ -596,7 +597,7 @@ class Block(nn.Module):
             return (x, present_kv) if use_cache else x
 
         if use_cache:
-            a, present_kv = self.attn(self.ln1(x), past_kv=past_kv, use_cache=True)
+            a, present_kv = self.attn(self.ln1(x), past_kv=past_kv, use_cache=True, pos_offset=pos_offset)
             x = x + a * self.resid_scale
             x = x + self.mlp(self.ln2(x)) * self.resid_scale
             return x, present_kv
@@ -761,7 +762,7 @@ class GPT(nn.Module):
             )
         if loss_last_n is not None and (targets is None or not 1 <= loss_last_n <= T):
             raise ValueError("loss_last_n requires targets and must be within the sequence length")
-        pos_offset = past_kv[0][0].size(2) if past_kv and past_kv[0] is not None else 0
+        pos_offset = past_kv[-1][0].size(2) if past_kv and past_kv[-1] is not None else 0
         assert pos_offset + T <= self.cfg.block_size, (
             f"sequence {pos_offset + T} > block_size {self.cfg.block_size}"
         )
@@ -775,7 +776,7 @@ class GPT(nn.Module):
         for i, block in enumerate(self.blocks):
             layer_past = past_kv[i] if past_kv is not None else None
             if use_cache:
-                x, present = block(x, past_kv=layer_past, use_cache=True)
+                x, present = block(x, past_kv=layer_past, use_cache=True, pos_offset=pos_offset)
                 new_kv.append(present)
             elif self.training and self.checkpoint_stride and i % self.checkpoint_stride == 0:
                 # recompute this block in backward instead of storing its activations
@@ -810,7 +811,7 @@ def generate(model, idx, max_new, temperature=1.0, top_k=None, repetition_penalt
                 else idx[:, -model.config.block_size:]
             )
         else:
-            cached_len = kv_cache[0][0].size(2)
+            cached_len = kv_cache[-1][0].size(2)
             if cached_len >= model.config.block_size:
                 # Slide window by keeping the most recent block_size - 1 tokens and re-prefilling
                 idx_cond = idx[:, -(model.config.block_size - 1):]
