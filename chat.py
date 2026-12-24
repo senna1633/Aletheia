@@ -230,7 +230,7 @@ def respond(model, tok, prompt_ids, block, device, settings, emit):
         for _ in range(int(settings["max_new_tokens"])):
             if kv_cache is None:
                 ctx = idx[:, -block:]
-            elif kv_cache[0][0].size(2) >= block:
+            elif kv_cache[-1][0].size(2) >= block:
                 ctx = idx[:, -(block - 1):]
                 kv_cache = None
             else:
@@ -489,11 +489,11 @@ def main():
                     history.append({"role": "assistant", "content": text})
                     break
                 if tool_rounds >= MAX_TOOL_ROUNDS:
-                    text = ("Ik heb het maximum aantal zoekrondes bereikt. "
-                            "Geef aan welke informatie je nog nodig hebt.")
+                    print(ink(DIM, f"max tool rounds ({MAX_TOOL_ROUNDS}) reached"))
                     if not continuation:
                         history.append({"role": "user", "content": line})
-                    history.append({"role": "assistant", "content": text})
+                    if text:
+                        history.append({"role": "assistant", "content": text})
                     break
                 if not continuation:
                     history.append({"role": "user", "content": line})
